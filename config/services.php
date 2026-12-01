@@ -35,4 +35,13 @@ return [
         ],
     ],
 
+    'wildberries' => [
+        // Используются, только если у аккаунта нет своего API-сервиса/активного токена
+        'host' => env('WB_API_HOST', 'http://109.73.206.144:6969'),
+        'key' => env('WB_API_KEY'),
+        'timeout' => (int) env('WB_API_TIMEOUT', 30),
+        'max_attempts' => (int) env('WB_API_MAX_ATTEMPTS', 6),
+        'page_limit' => (int) env('WB_API_PAGE_LIMIT', 500),
+    ],
+
 ];

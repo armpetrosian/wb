@@ -2,29 +2,32 @@
 
 namespace App\Models;
 
-use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
 
 class Stock extends Model
 {
     protected $fillable = [
         'account_id',
-        'sku',
+        'date',
+        'barcode',
+        'warehouse_name',
         'nm_id',
-        'warehouse_id',
+        'supplier_article',
         'quantity',
+        'quantity_full',
         'in_way_to_client',
         'in_way_from_client',
-        'date',
-        'data',
         'payload',
     ];
 
     protected $casts = [
+        'date' => 'date',
         'quantity' => 'integer',
+        'quantity_full' => 'integer',
         'in_way_to_client' => 'integer',
         'in_way_from_client' => 'integer',
-        'data' => 'array',
+        'payload' => 'array',
     ];
 
     public function account()
@@ -37,14 +40,9 @@ class Stock extends Model
         return $query->where('account_id', $accountId);
     }
 
-    public function scopeRecentlyUpdated(Builder $query, $hours = 24)
+    public function scopeForWarehouse(Builder $query, string $warehouseName)
     {
-        return $query->where('updated_at', '>=', now()->subHours($hours));
-    }
-
-    public function scopeForWarehouse(Builder $query, $warehouseId)
-    {
-        return $query->where('warehouse_id', $warehouseId);
+        return $query->where('warehouse_name', $warehouseName);
     }
 
     public function scopeLowQuantity(Builder $query, $threshold = 5)

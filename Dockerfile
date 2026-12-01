@@ -26,5 +26,8 @@ COPY . .
 # Установка PHP-зависимостей (без запуска artisan при билде)
 RUN composer install --no-dev --optimize-autoloader --no-scripts
 
-# Генерация оптимизаций Laravel (будет выполняться уже после запуска контейнера)
+# Подготовка при старте: .env, зависимости, APP_KEY, миграции (см. docker/entrypoint.sh)
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
 CMD ["php-fpm"]

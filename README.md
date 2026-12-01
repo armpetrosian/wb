@@ -1,120 +1,164 @@
 # WB Sync
 
-# Приложение для синхронизации данных с Wildberries через API.
+Приложение для синхронизации данных (продажи, заказы, остатки, поставки) с Wildberries через API.
 
-## Полная настройка
+Стек: PHP 8.2, Laravel 12, MySQL 5.7 (порт 3308), Docker.
 
-### Запуск системы
+## Быстрый старт
+
+### 1. Запуск
 
 ```bash
 docker-compose up -d --build
-docker-compose exec app composer install --no-dev --optimize-autoloader
+docker-compose logs -f app   # дождаться строки "fpm is running" (первый запуск ~1 мин)
 ```
-### Создание базовых сущностей
+
+При старте контейнер `app` сам ([docker/entrypoint.sh](docker/entrypoint.sh)):
+создаёт `.env` из `.env.example` (если его нет), выполняет `composer install`, генерирует `APP_KEY`,
+дожидается MySQL и применяет миграции. Контейнер `scheduler` запускается после этого.
+
+Приложение: http://localhost:8080, MySQL: `localhost:3308` (`wb_user` / `1111`, БД `wb_sync`).
+
+### 2. Создание базовых сущностей
+
+Порядок важен: тип токена → API-сервис → компания → аккаунт → токен.
+
 ```bash
 docker-compose exec app php artisan token-type:create "WB API Token" "wb_api_token"
 docker-compose exec app php artisan api-service:create "Wildberries API" "wildberries" "http://109.73.206.144:6969" --active
 docker-compose exec app php artisan company:create "Моя Компания" "Wildberries интеграция"
-docker-compose exec app php artisan token:create 1 1 "ВАШ_ТОКЕН" --active
 docker-compose exec app php artisan account:create 1 1 "Основной аккаунт" --active
+docker-compose exec app php artisan token:create 1 "Основной токен" "ВАШ_ТОКЕН" --token_type=wb_api_token --active
 ```
 
-### Получение и обработка данных
+Аргументы:
+- `account:create {company_id} {api_service_id} {name} [--active]`;
+- `token:create {account_id} {name} {token_value} [--token_type=wb_api_token] [--active]`.
+  При `--active` остальные токены этого типа у аккаунта деактивируются.
 
-#### Получение данных из API
+Посмотреть созданное: `account:list`, `token:list`, `token-type:list`.
+
+### 3. Синхронизация
+
 ```bash
-# Получение продаж за конкретные даты
-docker-compose exec app php artisan wb:fetch-sales --account_id=1 --dateFrom=2025-09-24 --dateTo=2025-09-24
+# Все типы данных для аккаунта за период
+docker-compose exec app php artisan wb:sync all --account_id=1 --dateFrom=2025-09-24 --dateTo=2025-09-24
 
-# Получение всех типов данных (sales, orders, stocks, incomes)
-docker-compose exec app php artisan wb:fetch-all --account_id=1 --dateFrom=2025-09-24 --dateTo=2025-09-24
-
-# Обработка сырых данных
-docker-compose exec app php artisan wb:process-raw --account_id=1 --fresh
-```
-
-#### Синхронизация данных
-```bash
-# Синхронизация конкретного типа данных для аккаунта
+# Один тип данных
 docker-compose exec app php artisan wb:sync sales --account_id=1 --dateFrom=2025-09-24 --dateTo=2025-09-24
 
-# Синхронизация всех типов данных для конкретного аккаунта
-docker-compose exec app php artisan wb:sync-all all --account_id=1 --dateFrom=2025-09-24 --dateTo=2025-09-24
-
-# Синхронизация для всех активных аккаунтов
-docker-compose exec app php artisan wb:sync-all sales
+# Все активные аккаунты (без --account_id)
+docker-compose exec app php artisan wb:sync-all all
 ```
 
-### Ежедневное обновление (Scheduler)
-#### Обновление данных дважды в день: 01:00 и 13:00 по МСК.
+Проверить результат:
+
 ```bash
-docker-compose exec app php artisan wb:update-daily
-docker-compose exec app php artisan wb:update-daily --account_id=1
-docker-compose exec app php artisan wb:update-daily --all
+docker-compose exec db mysql -P3308 -uwb_user -p1111 wb_sync \
+  -e "select 'sales', count(*) from sales union all select 'orders', count(*) from orders union all select 'stocks', count(*) from stocks union all select 'incomes', count(*) from incomes;"
 ```
 
-### Дополнительные опции обработки данных
+## Ежедневное обновление (Scheduler)
 
-#### Обработка сырых данных с различными параметрами:
+`wb:update-daily` запускается автоматически **в 01:00 и 13:00 по МСК** контейнером `scheduler`
+(`php artisan schedule:work`). Расписание описано в [routes/console.php](routes/console.php).
+
 ```bash
-# Обработка всех свежих данных аккаунта (последние 7 дней)
-docker-compose exec app php artisan wb:process-raw --account_id=1
+# Проверить расписание
+docker-compose exec app php artisan schedule:list
 
-# Обработка данных за последние 3 дня
-docker-compose exec app php artisan wb:process-raw --account_id=1 --dateFrom=3
+# Запустить вручную
+docker-compose exec app php artisan wb:update-daily                 # все активные аккаунты
+docker-compose exec app php artisan wb:update-daily --account_id=1  # один аккаунт
+```
 
-# Обработка данных за конкретный период
-docker-compose exec app php artisan wb:process-raw --account_id=1 --dateFrom=2025-01-15 --dateTo=2025-01-20
+Глубина обновления: продажи и заказы — 7 дней, поставки — 30 дней, остатки — на текущий день.
+Лог планировщика: `storage/logs/wb-update.log`.
 
-# Только свежие данные (7 дней)
+## Сырые данные: выгрузка и повторная обработка
+
+Помимо `wb:sync` (выгрузка + сохранение за один шаг), можно разделить этапы:
+
+```bash
+# 1. Только выгрузить ответы API в raw_responses
+docker-compose exec app php artisan wb:fetch-all --account_id=1 --dateFrom=2025-09-24 --dateTo=2025-09-24
+
+# 2. Разобрать raw_responses в таблицы sales/orders/stocks/incomes
 docker-compose exec app php artisan wb:process-raw --account_id=1 --fresh
-
-# С указанием размера батча
-docker-compose exec app php artisan wb:process-raw --account_id=1 --chunk=50 --fresh
-
-# Для больших объемов данных можно увеличить размер батча
-docker-compose exec app php artisan wb:process-raw --chunk=200
 ```
 
-## Доступные WB API команды
+Параметры `wb:process-raw` (период относится к дате выгрузки):
 
-| Команда | Описание | Основные параметры |
-|---------|----------|--------------------|
-| `wb:fetch-sales` | Получение продаж | `--account_id`, `--dateFrom`, `--dateTo` |
-| `wb:fetch-all` | Получение всех типов данных | `--account_id`, `--dateFrom`, `--dateTo` |
-| `wb:sync` | Синхронизация конкретного типа | `type`, `--account_id`, `--dateFrom`, `--dateTo` |
-| `wb:sync-all` | Синхронизация всех/конкретного аккаунта | `type`, `--account_id`, `--dateFrom`, `--dateTo` |
-| `wb:update-daily` | Ежедневное обновление | `--account_id`, `--all` |
-| `wb:process-raw` | Обработка сырых данных | `--account_id`, `--dateFrom`, `--dateTo`, `--fresh`, `--chunk` |
+```bash
+wb:process-raw --account_id=1                                          # выгрузки за последние 7 дней
+wb:process-raw --account_id=1 --dateFrom=3                             # за последние 3 дня
+wb:process-raw --account_id=1 --dateFrom=2025-01-15 --dateTo=2025-01-20
+wb:process-raw --account_id=1 --chunk=50                               # размер батча
+```
+
+Обработка идемпотентна: повторный запуск обновляет записи, а не создаёт дубли.
+
+## Команды
+
+| Команда | Описание | Параметры |
+|---------|----------|-----------|
+| `wb:sync` | Выгрузка и сохранение данных | `type` (sales, orders, stocks, incomes, all), `--account_id`, `--all-accounts`, `--dateFrom`, `--dateTo` |
+| `wb:sync-all` | То же, по умолчанию для всех активных аккаунтов | `type`, `--account_id`, `--dateFrom`, `--dateTo` |
+| `wb:update-daily` | Регулярное обновление (планировщик) | `--account_id`, `--all-accounts` |
+| `wb:fetch-sales` | Инкрементальная выгрузка продаж (с даты последней продажи в БД) | `--account_id`, `--dateFrom`, `--dateTo` |
+| `wb:fetch-all` | Выгрузка всех типов в `raw_responses` | `--account_id`, `--dateFrom`, `--dateTo` |
+| `wb:process-raw` | Разбор `raw_responses` | `--account_id`, `--dateFrom`, `--dateTo`, `--fresh`, `--chunk` |
+
+Даты — в формате `YYYY-MM-DD`. По умолчанию `dateFrom` — вчера, `dateTo` — сегодня.
+При ошибке команды возвращают ненулевой код выхода.
+
+## Тесты
+
+```bash
+docker-compose exec app php artisan test
+```
+
+Тесты используют SQLite в памяти (принудительно, см. `phpunit.xml`) и подменённый HTTP-слой:
+рабочая база MySQL и реальный API не затрагиваются.
+Покрыто: пагинация, повторы запросов (429/5xx/сетевые ошибки, `Retry-After`), отсутствие повторов на 4xx,
+маскирование токена в логах, сохранение всех типов данных, идемпотентность, изоляция аккаунтов,
+команды `wb:*`, расписание планировщика.
 
 ## Особенности
 
-- **Поддержка нестандартного порта MySQL (3308)**
-- **Обработка ошибок API с retry механизмом:**
-  - Too many requests (429) с экспоненциальной задержкой и джиттером (до 6 попыток)
-  - Автоматические повторы при временных сбоях (400, 500 ошибки)
-- **Подробный вывод отладочной информации в консоль:**
-  - `DEBUG` – отладочная информация (только при включенном режиме отладки)
-  - `INFO` – основная информация о процессе
-  - `WARN` – предупреждения (например, при повторных попытках)
-  - `ERROR` – критические ошибки
-- **Гибкая архитектура:**
-  - Структура базы данных: компании → аккаунты → токены → API-сервисы
-  - Фабрика клиентов для унифицированного создания API клиентов
-  - Репозиторий паттерн для работы с данными
-- **Возможности:**
-  - Создание новых компаний, аккаунтов, токенов и API-сервисов через Artisan команды
-  - Пагинация больших объемов данных
-  - Сохранение сырых ответов API для анализа и повторной обработки
-  - Batch обработка данных с настраиваемым размером чанков
+- **Хранение данных**
+  - Ключевые поля вынесены в колонки, полная запись API сохраняется в `payload` (JSON).
+  - Уникальность: продажи — `sale_id`; заказы — `g_number` + `odid`; остатки — дата + баркод + склад;
+    поставки — `income_id` + баркод + склад (все ключи — в рамках аккаунта).
+  - Сохранение через upsert: повторная синхронизация не создаёт дублей.
+- **Обработка ошибок API**
+  - 429 и 5xx, таймауты и сетевые ошибки повторяются с экспоненциальной задержкой и джиттером
+    (до 6 попыток, учитывается заголовок `Retry-After`).
+  - Остальные 4xx (неверный токен, неверные параметры) не повторяются.
+  - Если попытки исчерпаны, синхронизация завершается ошибкой, а не сохраняет неполные данные.
+- **Логирование**: `INFO`/`WARN`/`ERROR` в консоль и `storage/logs/laravel.log`, `DEBUG` — только при `APP_DEBUG=true`.
+  Токен в логах маскируется.
+- **Архитектура**: компании → аккаунты → токены / API-сервисы; клиент API создаётся под аккаунт
+  через `WbApiClientFactory`; преобразование записей API — в `WbRecordMapper`.
+
+## Настройки (.env)
+
+| Переменная | По умолчанию | Описание |
+|------------|--------------|----------|
+| `WB_API_HOST` | `http://109.73.206.144:6969` | Запасной хост, если у аккаунта не задан API-сервис |
+| `WB_API_KEY` | — | Запасной токен, если у аккаунта нет активного |
+| `WB_API_TIMEOUT` | 30 | Таймаут запроса, сек |
+| `WB_API_MAX_ATTEMPTS` | 6 | Максимум попыток на запрос |
+| `WB_API_PAGE_LIMIT` | 500 | Записей на страницу |
 
 ## Структура проекта
 
 ```
 app/
-├── Console/Commands/     # Artisan команды для работы с WB API
-├── Models/              # Eloquent модели (Account, Sale, Order, Stock, Income)
-├── Services/            # Сервисные классы (WbApiClient, WbSyncService)
-├── Repositories/        # Репозитории для работы с данными
-└── Policies/           # Политики доступа
+├── Console/Commands/     # Artisan-команды (wb:*, account:*, token:*, ...)
+├── Models/               # Eloquent-модели (Account, Token, Sale, Order, Stock, Income, ...)
+├── Repositories/         # SaleRepository
+└── Services/             # WbApiClient, WbApiClientFactory, WbSyncService, WbRecordMapper
+routes/console.php        # Расписание планировщика
+tests/                    # Unit- и Feature-тесты
 ```

@@ -4,169 +4,83 @@ namespace App\Services;
 
 use App\Models\Account;
 use App\Models\RawResponse;
-use App\Models\Sale;
-use App\Models\Order;
-use App\Models\Stock;
-use App\Models\Income;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Carbon;
 
 class WbSyncService
 {
     protected WbApiClient $client;
-    protected ?Account $account = null;
+    protected Account $account;
+    protected WbRecordMapper $mapper;
 
-    protected array $endpoints = [
-        'sales' => 'sales',
-        'orders' => 'orders',
-        'stocks' => 'stocks',
-        'incomes' => 'incomes',
-    ];
-
-    public function __construct(WbApiClient $client)
+    public function __construct(WbApiClient $client, ?WbRecordMapper $mapper = null)
     {
+        $account = $client->getAccount();
+        if (!$account) {
+            throw new \InvalidArgumentException('WbSyncService требует клиент, привязанный к аккаунту');
+        }
+
         $this->client = $client;
-        $this->account = $client->getAccount();
+        $this->account = $account;
+        $this->mapper = $mapper ?? new WbRecordMapper();
     }
 
+    /**
+     * Выгружает данные одного типа, сохраняет сырой ответ и нормализованные записи.
+     *
+     * @param  array{dateFrom?: string, dateTo?: string}  $params
+     * @return array{success: bool, processed: int, message: string}
+     */
     public function sync(string $type, array $params = []): array
     {
-        if (!isset($this->endpoints[$type])) {
+        if (!in_array($type, WbRecordMapper::TYPES, true)) {
             throw new \InvalidArgumentException("Invalid sync type: {$type}");
         }
 
-        $endpoint = $this->endpoints[$type];
-        $page = 1;
-        $limit = 1000;
-        $totalProcessed = 0;
-        $hasMore = true;
+        $dateFrom = $params['dateFrom'] ?? now()->subDay()->toDateString();
+        $dateTo = $params['dateTo'] ?? now()->toDateString();
 
         try {
-            // Получаем данные через соответствующий метод клиента
-            $dateFrom = $params['dateFrom'] ?? now()->subDay()->format('Y-m-d');
-            $dateTo = $params['dateTo'] ?? now()->format('Y-m-d');
-            
-            $response = match($type) {
-                'sales' => $this->client->getSales($dateFrom, $dateTo, $params),
-                'orders' => $this->client->getOrders($dateFrom, $dateTo, $params),
-                'stocks' => $this->client->getStocks($dateFrom, $params),
-                'incomes' => $this->client->getIncomes($dateFrom, $dateTo, $params),
-                default => []
+            $items = match ($type) {
+                'sales' => $this->client->getSales($dateFrom, $dateTo),
+                'orders' => $this->client->getOrders($dateFrom, $dateTo),
+                'stocks' => $this->client->getStocks(),
+                'incomes' => $this->client->getIncomes($dateFrom, $dateTo),
             };
 
-            // Сохраняем сырой ответ
-            $rawResponse = RawResponse::create([
-                'account_id' => $this->account?->id ?? null,
-                'endpoint' => $endpoint,
-                'request_payload' => json_encode($params),
-                'response_body' => json_encode($response),
+            $raw = RawResponse::create([
+                'account_id' => $this->account->id,
+                'endpoint' => $type,
+                'request_payload' => json_encode(compact('dateFrom', 'dateTo')),
+                'response_body' => json_encode($items, JSON_UNESCAPED_UNICODE),
                 'http_status' => 200,
+                'processed' => false,
                 'fetched_at' => now(),
-                'processed' => false
             ]);
 
-            // Обрабатываем данные
-            $processed = $this->processResponse($type, $response, $this->account?->id);
-            $totalProcessed += $processed;
+            $processed = $this->mapper->save($type, $items, $this->account->id);
 
-            // Обновляем статус обработки
-            $rawResponse->update(['processed' => true]);
+            $raw->update(['processed' => true]);
+            $this->account->updateLastUpdateDate($type);
+
+            $skipped = count($items) - $processed;
 
             return [
                 'success' => true,
-                'processed' => $totalProcessed,
-                'message' => "Успешно синхронизировано {$totalProcessed} записей"
+                'processed' => $processed,
+                'message' => "Успешно синхронизировано {$processed} записей"
+                    . ($skipped > 0 ? " (пропущено без идентификатора или дублей: {$skipped})" : ''),
             ];
-
-        } catch (\Exception $e) {
-            Log::error("WB Sync failed for {$type}: " . $e->getMessage());
+        } catch (\Throwable $e) {
+            Log::error("WB Sync failed for {$type}", [
+                'account_id' => $this->account->id,
+                'error' => $e->getMessage(),
+            ]);
 
             return [
                 'success' => false,
-                'processed' => $totalProcessed,
-                'message' => "Ошибка синхронизации: " . $e->getMessage()
+                'processed' => 0,
+                'message' => 'Ошибка синхронизации: ' . $e->getMessage(),
             ];
         }
-    }
-
-    protected function processResponse(string $type, array $data, ?int $accountId): int
-    {
-        $items = $data;
-        $processed = 0;
-
-        foreach ($items as $item) {
-            try {
-                switch ($type) {
-                    case 'sales':
-                        Sale::updateOrCreate(
-                            [
-                                'account_id' => $accountId,
-                                'sale_id' => $item['sale_id'] ?? null
-                            ],
-                            array_merge($item, [
-                                'account_id' => $accountId,
-                                'date' => $item['date'] ?? now(),
-                                'amount' => $item['totalPrice'] ?? 0,
-                                'payload' => json_encode($item)
-                            ])
-                        );
-                        break;
-                    case 'orders':
-                        Order::updateOrCreate(
-                            [
-                                'account_id' => $accountId,
-                                'order_id' => $item['odid'] ?? null
-                            ],
-                            array_merge($item, [
-                                'account_id' => $accountId,
-                                'date' => $item['date'] ?? now(),
-                                'total' => $item['totalPrice'] ?? 0,
-                                'payload' => json_encode($item)
-                            ])
-                        );
-                        break;
-                    case 'stocks':
-                        // Для остатков используем date как уникальный ключ
-                        $date = $item['date'] ?? now()->format('Y-m-d');
-                        Stock::updateOrCreate(
-                            [
-                                'account_id' => $accountId,
-                                'date' => $date
-                            ],
-                            array_merge($item, [
-                                'account_id' => $accountId,
-                                'date' => $date,
-                                'quantity' => $item['quantity'] ?? 0,
-                                'payload' => json_encode($item)
-                            ])
-                        );
-                        break;
-                    case 'incomes':
-                        // Для доходов используем date как уникальный ключ
-                        $date = $item['date'] ?? now()->format('Y-m-d');
-                        Income::updateOrCreate(
-                            [
-                                'account_id' => $accountId,
-                                'date' => $date
-                            ],
-                            array_merge($item, [
-                                'account_id' => $accountId,
-                                'date' => $date,
-                                'amount' => $item['totalPrice'] ?? 0,
-                                'payload' => json_encode($item)
-                            ])
-                        );
-                        break;
-                }
-                $processed++;
-            } catch (\Exception $e) {
-                Log::error("Failed to process {$type} item: " . $e->getMessage(), [
-                    'item' => $item,
-                    'account_id' => $accountId
-                ]);
-            }
-        }
-
-        return $processed;
     }
 }

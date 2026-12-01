@@ -41,6 +41,12 @@ class UpdateToken extends Command
 
         if ($this->option('active')) {
             $token->is_active = true;
+
+            // У аккаунта должен быть один активный токен каждого типа
+            Token::where('account_id', $token->account_id)
+                ->where('token_type_id', $token->token_type_id)
+                ->where('id', '!=', $token->id)
+                ->update(['is_active' => false]);
         }
 
         $token->last_used_at = now();

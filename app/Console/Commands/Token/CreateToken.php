@@ -14,7 +14,7 @@ class CreateToken extends Command
                             {account_id : ID аккаунта}
                             {name : Название токена}
                             {token_value : Значение токена}
-                            {--token_type=api_key : Тип токена (slug)}
+                            {--token_type=wb_api_token : Тип токена (slug)}
                             {--refresh_token= : Refresh токен}
                             {--expires_at= : Дата истечения срока действия (Y-m-d H:i:s)}
                             {--active : Сделать токен активным}';
@@ -31,7 +31,8 @@ class CreateToken extends Command
 
         $tokenType = TokenType::where('slug', $this->option('token_type'))->first();
         if (!$tokenType) {
-            $this->error('Тип токена не найден');
+            $this->error("Тип токена '{$this->option('token_type')}' не найден");
+            $this->line('Доступные типы: ' . (TokenType::pluck('slug')->implode(', ') ?: 'нет, создайте командой token-type:create'));
             return 1;
         }
 
@@ -41,15 +42,23 @@ class CreateToken extends Command
             'name' => $this->argument('name'),
             'token_value' => $this->argument('token_value'),
             'refresh_token' => $this->option('refresh_token'),
-            'is_active' => $this->option('active', false),
+            'is_active' => (bool) $this->option('active'),
         ];
 
         if ($this->option('expires_at')) {
             $tokenData['expires_at'] = $this->option('expires_at');
         }
 
-        $token = new Token($tokenData);
-        $token->save();
+        $token = DB::transaction(function () use ($tokenData) {
+            // У аккаунта должен быть один активный токен каждого типа
+            if ($tokenData['is_active']) {
+                Token::where('account_id', $tokenData['account_id'])
+                    ->where('token_type_id', $tokenData['token_type_id'])
+                    ->update(['is_active' => false]);
+            }
+
+            return Token::create($tokenData);
+        });
 
         $this->info("Токен успешно создан!");
         $this->line("ID: " . $token->id);

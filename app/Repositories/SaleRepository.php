@@ -3,7 +3,7 @@
 namespace App\Repositories;
 
 use App\Models\Sale;
-use Carbon\Carbon;
+use Illuminate\Support\Carbon;
 
 class SaleRepository
 {
@@ -25,21 +25,13 @@ class SaleRepository
             ->get();
     }
 
-    public function updateOrCreateSale($accountId, array $saleData, $uniqueKey = 'sale_id')
+    /**
+     * Дата самой свежей продажи аккаунта в БД (или null, если продаж нет).
+     */
+    public function getLastUpdateDate($accountId): ?Carbon
     {
-        return Sale::updateOrCreate(
-            [
-                'account_id' => $accountId,
-                $uniqueKey => $saleData[$uniqueKey] ?? null,
-            ],
-            $saleData
-        );
-    }
+        $max = Sale::query()->forAccount($accountId)->max('date');
 
-    public function getLastUpdateDate($accountId)
-    {
-        return Sale::query()
-            ->forAccount($accountId)
-            ->max('date');
+        return $max ? Carbon::parse($max) : null;
     }
 }
